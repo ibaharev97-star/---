@@ -1,0 +1,423 @@
+#define _CRT_SECURE_NO_WARNINGS
+#define _WINSOCK_DEPRECATED_NO_WARNINGS
+
+#include <windows.h>
+#include <commctrl.h>
+#include <psapi.h>
+#include <pdh.h>
+#include <string>
+#include <vector>
+#include <thread>
+#include <atomic>
+#include <algorithm>
+#include <mutex>
+#include <cstdio>
+
+#pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "pdh.lib")
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "wbemuuid.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
+
+#include <comdef.h>
+#include <wbemidl.h>
+
+using namespace std;
+
+// Глобальные переменные
+HWND hMainWindow;
+HWND hProcessList;
+HWND hCpuBar;
+HWND hRamBar;
+HWND hStatusBar;
+HWND hTempText;
+HBRUSH hDarkBrush;
+HFONT hFontNormal;
+
+atomic<bool> running(true);
+atomic<int> cpuUsage(0);
+atomic<int> ramUsage(0);
+atomic<int> cpuTemp(0);
+atomic<int> gpuTemp(0);
+
+PDH_HQUERY cpuQuery;
+PDH_HCOUNTER cpuCounter;
+
+IWbemLocator* pLocator = NULL;
+IWbemServices* pServices = NULL;
+
+struct ProcessInfo {
+    DWORD pid;
+    string name;
+    SIZE_T memoryMB;
+};
+
+mutex processMutex;
+vector<ProcessInfo> processes;
+
+void InitCPU() {
+    PdhOpenQueryW(NULL, 0, &cpuQuery);
+    PdhAddEnglishCounterW(cpuQuery, L"\\Processor(_Total)\\% Processor Time", 0, &cpuCounter);
+    PdhCollectQueryData(cpuQuery);
+}
+
+void InitWMI() {
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    CoInitializeSecurity(NULL, -1, NULL, NULL, RPC_C_AUTHN_LEVEL_DEFAULT,
+        RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE, NULL);
+    CoCreateInstance(CLSID_WbemLocator, NULL, CLSCTX_INPROC_SERVER,
+        IID_IWbemLocator, (LPVOID*)&pLocator);
+    pLocator->ConnectServer(_bstr_t(L"ROOT\\WMI"), NULL, NULL, 0, NULL, 0, 0, &pServices);
+}
+
+int GetCPUUsage() {
+    PDH_FMT_COUNTERVALUE counterVal;
+    PdhCollectQueryData(cpuQuery);
+    if (PdhGetFormattedCounterValue(cpuCounter, PDH_FMT_DOUBLE, NULL, &counterVal) == ERROR_SUCCESS) {
+        return (int)counterVal.doubleValue;
+    }
+    return 0;
+}
+
+int GetRAMUsage() {
+    MEMORYSTATUSEX memInfo;
+    memInfo.dwLength = sizeof(MEMORYSTATUSEX);
+    GlobalMemoryStatusEx(&memInfo);
+    return (int)memInfo.dwMemoryLoad;
+}
+
+// Реальное получение температуры CPU через MSAcpi_ThermalZoneTemperature
+int GetCPUTemp() {
+    if (!pServices) return 0;
+    
+    IEnumWbemClassObject* pEnumerator = NULL;
+    HRESULT hr = pServices->ExecQuery(
+        _bstr_t("WQL"),
+        _bstr_t("SELECT * FROM MSAcpi_ThermalZoneTemperature"),
+        WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+        NULL, &pEnumerator);
+    
+    if (FAILED(hr) || !pEnumerator) return 0;
+    
+    IWbemClassObject* pclsObj = NULL;
+    ULONG uReturn = 0;
+    int temp = 0;
+    
+    while (pEnumerator) {
+        HRESULT hrNext = pEnumerator->Next(WBEM_INFINITE, 1, &pclsObj, &uReturn);
+        if (FAILED(hrNext) || uReturn == 0) break;
+        
+        VARIANT vtProp;
+        VariantInit(&vtProp);
+        
+        if (SUCCEEDED(pclsObj->Get(L"CurrentTemperature", 0, &vtProp, 0, 0))) {
+            // Температура в десятых долях Кельвина
+            // Переводим в Цельсии
+            double kelvin = V_I4(&vtProp) / 10.0;
+            temp = (int)(kelvin - 273.15);
+            VariantClear(&vtProp);
+        }
+        pclsObj->Release();
+        
+        if (temp > 0 && temp < 150) break;  // Разумный диапазон
+    }
+    
+    pEnumerator->Release();
+    return temp;
+}
+
+// Получение температуры GPU
+int GetGPUTemp() {
+    HANDLE hReadPipe, hWritePipe;
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(SECURITY_ATTRIBUTES);
+    sa.bInheritHandle = TRUE;
+    sa.lpSecurityDescriptor = NULL;
+    
+    CreatePipe(&hReadPipe, &hWritePipe, &sa, 0);
+    
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = hWritePipe;
+    si.hStdError = hWritePipe;
+    
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    
+    wchar_t cmd[] = L"nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits";
+    
+    if (CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        CloseHandle(hWritePipe);
+        
+        char buffer[128] = "";
+        DWORD bytesRead;
+        ReadFile(hReadPipe, buffer, sizeof(buffer) - 1, &bytesRead, NULL);
+        buffer[bytesRead] = '\0';
+        
+        WaitForSingleObject(pi.hProcess, 5000);
+        
+        CloseHandle(hReadPipe);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        
+        return atoi(buffer);
+    }
+    
+    CloseHandle(hReadPipe);
+    CloseHandle(hWritePipe);
+    return 0;
+}
+
+void UpdateProcesses() {
+    DWORD pids[2048], needed;
+    if (!EnumProcesses(pids, sizeof(pids), &needed)) return;
+    
+    int count = needed / sizeof(DWORD);
+    vector<ProcessInfo> newProcesses;
+    
+    for (int i = 0; i < count; i++) {
+        HANDLE proc = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pids[i]);
+        if (!proc) continue;
+        
+        ProcessInfo info;
+        info.pid = pids[i];
+        
+        char name[256] = "";
+        GetModuleBaseNameA(proc, NULL, name, sizeof(name));
+        info.name = name;
+        
+        PROCESS_MEMORY_COUNTERS pmc;
+        if (GetProcessMemoryInfo(proc, &pmc, sizeof(pmc))) {
+            info.memoryMB = pmc.WorkingSetSize / 1024 / 1024;
+        }
+        
+        newProcesses.push_back(info);
+        CloseHandle(proc);
+    }
+    
+    sort(newProcesses.begin(), newProcesses.end(), [](ProcessInfo& a, ProcessInfo& b) {
+        return a.memoryMB > b.memoryMB;
+    });
+    
+    lock_guard<mutex> lock(processMutex);
+    processes = newProcesses;
+}
+
+void UpdateUI() {
+    while (running) {
+        cpuUsage = GetCPUUsage();
+        ramUsage = GetRAMUsage();
+        cpuTemp = GetCPUTemp();
+        gpuTemp = GetGPUTemp();
+        
+        UpdateProcesses();
+        
+        PostMessage(hMainWindow, WM_USER + 1, 0, 0);
+        
+        Sleep(2000);
+    }
+}
+
+void UpdateProcessList() {
+    ListView_DeleteAllItems(hProcessList);
+    
+    lock_guard<mutex> lock(processMutex);
+    
+    for (int i = 0; i < processes.size() && i < 50; i++) {
+        wchar_t pid[20], name[300], mem[50];
+        
+        swprintf(pid, 20, L"%d", processes[i].pid);
+        MultiByteToWideChar(CP_ACP, 0, processes[i].name.c_str(), -1, name, 300);
+        swprintf(mem, 50, L"%.1f MB", (double)processes[i].memoryMB);
+        
+        LVITEM item;
+        ZeroMemory(&item, sizeof(item));
+        item.mask = LVIF_TEXT;
+        item.iItem = i;
+        item.iSubItem = 0;
+        item.pszText = pid;
+        ListView_InsertItem(hProcessList, &item);
+        
+        ListView_SetItemText(hProcessList, i, 1, name);
+        ListView_SetItemText(hProcessList, i, 2, mem);
+    }
+}
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_CREATE: {
+            hDarkBrush = CreateSolidBrush(RGB(30, 30, 30));
+            hFontNormal = CreateFontW(16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                DEFAULT_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+            
+            CreateWindowW(L"STATIC", L"SYSTEM MONITOR",
+                WS_VISIBLE | WS_CHILD | SS_CENTER,
+                200, 10, 300, 40, hwnd, NULL, NULL, NULL);
+            
+            CreateWindowW(L"STATIC", L"CPU:",
+                WS_VISIBLE | WS_CHILD,
+                50, 60, 50, 30, hwnd, NULL, NULL, NULL);
+            
+            hCpuBar = CreateWindowW(PROGRESS_CLASSW, L"",
+                WS_VISIBLE | WS_CHILD,
+                100, 60, 400, 30, hwnd, NULL, NULL, NULL);
+            SendMessageW(hCpuBar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+            
+            hTempText = CreateWindowW(L"STATIC", L"Temp: --",
+                WS_VISIBLE | WS_CHILD,
+                520, 60, 150, 30, hwnd, NULL, NULL, NULL);
+            
+            CreateWindowW(L"STATIC", L"RAM:",
+                WS_VISIBLE | WS_CHILD,
+                50, 100, 50, 30, hwnd, NULL, NULL, NULL);
+            
+            hRamBar = CreateWindowW(PROGRESS_CLASSW, L"",
+                WS_VISIBLE | WS_CHILD,
+                100, 100, 400, 30, hwnd, NULL, NULL, NULL);
+            SendMessageW(hRamBar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+            
+            hProcessList = CreateWindowW(WC_LISTVIEWW, L"",
+                WS_VISIBLE | WS_CHILD | LVS_REPORT | LVS_SINGLESEL,
+                50, 150, 600, 400, hwnd, NULL, NULL, NULL);
+            SendMessageW(hProcessList, WM_SETFONT, (WPARAM)hFontNormal, TRUE);
+            
+            LVCOLUMN col;
+            ZeroMemory(&col, sizeof(col));
+            col.mask = LVCF_TEXT | LVCF_WIDTH;
+            
+            col.pszText = (LPWSTR)L"PID";
+            col.cx = 80;
+            ListView_InsertColumn(hProcessList, 0, &col);
+            
+            col.pszText = (LPWSTR)L"Name";
+            col.cx = 350;
+            ListView_InsertColumn(hProcessList, 1, &col);
+            
+            col.pszText = (LPWSTR)L"Memory";
+            col.cx = 150;
+            ListView_InsertColumn(hProcessList, 2, &col);
+            
+            CreateWindowW(L"BUTTON", L"End Process",
+                WS_VISIBLE | WS_CHILD | BS_PUSHBUTTON,
+                50, 560, 150, 40, hwnd, (HMENU)1, NULL, NULL);
+            
+            CreateWindowW(L"BUTTON", L"Refresh",
+                WS_VISIBLE | WS_CHILD | BS_PUSHBUTTON,
+                220, 560, 100, 40, hwnd, (HMENU)2, NULL, NULL);
+            
+            hStatusBar = CreateWindowW(L"STATIC", L"Ready",
+                WS_VISIBLE | WS_CHILD,
+                50, 610, 600, 30, hwnd, NULL, NULL, NULL);
+            
+            InitCPU();
+            InitWMI();
+            
+            thread updateThread(UpdateUI);
+            updateThread.detach();
+            
+            break;
+        }
+        
+        case WM_COMMAND: {
+            if (LOWORD(wParam) == 1) {
+                int selected = ListView_GetNextItem(hProcessList, -1, LVNI_SELECTED);
+                if (selected >= 0) {
+                    wchar_t pidText[20];
+                    ListView_GetItemText(hProcessList, selected, 0, pidText, 20);
+                    
+                    DWORD pid = _wtoi(pidText);
+                    HANDLE proc = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+                    if (proc) {
+                        TerminateProcess(proc, 0);
+                        CloseHandle(proc);
+                    }
+                }
+            }
+            else if (LOWORD(wParam) == 2) {
+                UpdateProcesses();
+                UpdateProcessList();
+            }
+            break;
+        }
+        
+        case WM_USER + 1: {
+            SendMessageW(hCpuBar, PBM_SETPOS, cpuUsage.load(), 0);
+            SendMessageW(hRamBar, PBM_SETPOS, ramUsage.load(), 0);
+            
+            wchar_t tempText[200];
+            swprintf(tempText, 200, L"CPU: %d°C | GPU: %d°C", 
+                     cpuTemp.load(), gpuTemp.load());
+            SetWindowTextW(hTempText, tempText);
+            
+            UpdateProcessList();
+            
+            wchar_t status[300];
+            swprintf(status, 300, L"CPU: %d%% | RAM: %d%% | CPU Temp: %d°C | GPU Temp: %d°C | Processes: %d",
+                     cpuUsage.load(), ramUsage.load(), cpuTemp.load(), gpuTemp.load(), processes.size());
+            SetWindowTextW(hStatusBar, status);
+            break;
+        }
+        
+        case WM_CTLCOLORSTATIC: {
+            HDC hdc = (HDC)wParam;
+            SetTextColor(hdc, RGB(255, 255, 255));
+            SetBkColor(hdc, RGB(30, 30, 30));
+            return (LRESULT)hDarkBrush;
+        }
+        
+        case WM_DESTROY: {
+            running = false;
+            Sleep(2100);
+            PdhCloseQuery(cpuQuery);
+            if (pServices) pServices->Release();
+            if (pLocator) pLocator->Release();
+            CoUninitialize();
+            DeleteObject(hDarkBrush);
+            DeleteObject(hFontNormal);
+            PostQuitMessage(0);
+            break;
+        }
+    }
+    return DefWindowProc(hwnd, msg, wParam, lParam);
+}
+
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
+    INITCOMMONCONTROLSEX icex;
+    icex.dwSize = sizeof(INITCOMMONCONTROLSEX);
+    icex.dwICC = ICC_PROGRESS_CLASS | ICC_LISTVIEW_CLASSES;
+    InitCommonControlsEx(&icex);
+    
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInstance;
+    wc.lpszClassName = L"SYSTEM_MONITOR";
+    wc.hbrBackground = CreateSolidBrush(RGB(30, 30, 30));
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.hIcon = LoadIcon(NULL, IDI_APPLICATION);
+    
+    RegisterClassW(&wc);
+    
+    hMainWindow = CreateWindowW(
+        L"SYSTEM_MONITOR",
+        L"System Monitor",
+        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        100, 100, 720, 680,
+        NULL, NULL, hInstance, NULL
+    );
+    
+    ShowWindow(hMainWindow, nCmdShow);
+    UpdateWindow(hMainWindow);
+    
+    MSG msg;
+    while (GetMessage(&msg, NULL, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+    
+    return (int)msg.wParam;
+}
